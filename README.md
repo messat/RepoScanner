@@ -680,7 +680,6 @@ docs/
   adr/                    architecture decision records (index in docs/adr/README.md)
   design/                 design documents, one per issue
   images/                 diagrams used in the documentation
-  superpowers/plans/      implementation plans, one per issue (they quote the fixtures' fake secrets, so the folder is excluded from scans)
 src/
   RepoScanner.Core/       domain types and contracts shared by every project (no dependencies)
   RepoScanner.Data/       EF Core database access (DbContext, Fluent API configurations, migrations), shared with the dashboard
