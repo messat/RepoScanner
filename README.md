@@ -1,14 +1,153 @@
 # Repo Scanner
 
-A .NET 10 console app that scans Blacklight's Azure DevOps repositories for hard-coded secrets, vulnerable NuGet packages and insecure code patterns, and stores the findings in Azure SQL for the Code Repo Analysis Dashboard. It runs as an Azure Container Apps Job: it processes the queued repositories and exits.
+A .NET 10 console app that scans every repository in an Azure DevOps organisation for security problems. It runs as two Azure Container Apps jobs, one for the nightly scan and one for the dashboard's "Scan now", and for each scan request on its queue it:
 
-> Work in progress. This README grows as each feature is added.
+- **clones** the repository's default branch, its latest commit only, with a read-only PAT,
+- **scans** it for hard-coded secrets, NuGet packages with known vulnerabilities or deprecated versions, and insecure C# code patterns,
+- **saves** the findings in Azure SQL, matched to the ones already there, so a fixed finding is resolved and one that comes back is reopened,
+- **logs** a summary of each scan, so a scan that failed can be found in Log Analytics.
 
-## Architecture
+It is one part of Code Repo Analysis. The [Enqueuer](https://github.com/messat/Enqueuer) puts one scan request per repository on the nightly queue at 02:00 UTC, and the [Code Repo Analysis Dashboard](https://github.com/messat/Dashboard) shows the findings and lets developers suppress or resolve them. This repository also holds the data library the dashboard shares, and the pipeline that deploys the scanner and the dashboard. The decisions behind it are in [docs/adr](docs/adr/README.md), and each Issue's design is in [docs/design](docs/design).
+
+## Demo
+
+<a href="https://www.youtube.com/watch?v=RfSHf4KlVD0"><img src="https://img.youtube.com/vi/RfSHf4KlVD0/maxresdefault.jpg" alt="Code Repo Analysis Dashboard demo video" width="640"></a>
+
+The scanner has no screen of its own, so the video shows the Code Repo Analysis Dashboard, where its findings appear.
+
+## About this repository
+
+This GitHub repository is a copy of the working repository in Azure DevOps, with its full history: every commit, every feature branch and every pull request merge, from the first commit on 2026-09-23. That's why the docs and commit messages refer to Azure DevOps:
+
+- Numbers such as `#17` or `#100` are work items on the project's Azure Boards. Each Issue is a work item with its own `feature/` branch, named with its number: Issue 1 is `#2` (`feature/2-solution-skeleton-and-host`), and Issue 13 is `#76`.
+- `Merged PR 28` and the like are pull requests in Azure DevOps. `develop` holds the finished work from Issues 1 to 13; `main` receives it as a release.
+- `ADR-001` to `ADR-030` are this repository's decision records. `DASH-ADR-001` is one of the Dashboard's.
+
+## How it works
 
 ![Scanner architecture: enqueuer and scanner Container Apps Jobs, storage queues, Azure DevOps, nuget.org, Key Vault, Azure SQL and the Blazor dashboard](docs/images/scanner-architecture-v2.png)
 
-The enqueuer job puts one message per repository on a storage queue. The scanner job starts when messages arrive, clones each repository once, runs the secret, package and code-pattern scanners, and upserts the findings into Azure SQL. The Blazor dashboard reads the findings and lets developers suppress or resolve them. This repository contains the scanner job and the shared data library.
+Scan requests arrive in two lanes, each a queue with its own job: `scan-nightly`, which the enqueuer fills at 02:00 UTC, and `scan-ondemand`, which the dashboard's "Scan now" fills. Each lane also has a poison queue, `scan-nightly-poison` and `scan-ondemand-poison`: a side queue where a message that cannot be processed is put aside, and kept for 30 days for someone to look at, so it does not block the rest.
+
+1. **Starting.** Container Apps checks each queue every 30 seconds and starts that lane's job when a message is waiting, one execution at a time. The scanner starts with its settings from environment variables and the PAT from Key Vault, and takes the messages one at a time until the queue is empty or too little of its 50-minute budget is left for another repository.
+2. **Choosing.** A message it cannot read goes straight to its lane's poison queue. A request for a repository another execution is scanning, or one already scanned since the request was queued, is deleted without a scan.
+3. **Cloning.** git clones the repository's default branch, latest commit only, into a new folder, which is deleted after the scan. The PAT goes in a header sent only to the organisation.
+4. **Scanning.** The secret, package and code-pattern scanners each read the files in turn. A secret is saved only as a masked preview and a hash. If one scanner fails, the others carry on, and the scan run is `PartiallyCompleted`.
+5. **Saving.** The findings are matched to the ones already stored by fingerprint: new ones are added, ones no longer found are resolved and ones found again are reopened, each change recorded. Then the message is deleted. A failed scan leaves its message to be tried again, and on its 4th pick-up it is moved to the poison queue.
+6. **Reporting.** Each scan ends with one summary line. Every line about it carries the request's correlation ID, made by the enqueuer or the dashboard, so one search follows a request from the app that sent it to the end of its scan (see [Logs](#logs)).
+
+## Tech stack
+
+- .NET 10 console app on the .NET Generic Host, with every setting checked at start-up
+- EF Core with the SQL Server provider, for Azure SQL Database or a local SQL Server, and SQLite in memory for the Data tests
+- Roslyn (`Microsoft.CodeAnalysis.CSharp`), the C# compiler's parser, for the code-pattern scanner
+- nuget.org's vulnerability and package data over HTTP, with `NuGet.Versioning` for floating versions and `Microsoft.Extensions.Http.Resilience` for retries
+- git, run as a process, to clone from Azure DevOps
+- Azure Storage Queues (`Azure.Storage.Queues`), signed in with a managed identity through `Azure.Identity`, or Azurite locally
+- Serilog, writing text in Development and one compact JSON object per line everywhere else
+- NUnit, with coverlet enforcing 80% line coverage of Core and Scanner
+- Docker: a two-stage image on the .NET 10 runtime with git, running as a non-root user
+- Azure Pipelines, Azure Container Apps Jobs, Azure Container Registry, Key Vault, Azure SQL Database and Log Analytics, with App Service for the dashboard
+
+## Quick start
+
+The quickest way to see it work is to scan the pretend repositories in `tests/fixtures`, whose secrets are fake and whose insecure code is there on purpose. It needs only the .NET 10 SDK, SQL Server on your machine (Express is enough) with Windows authentication, and an internet connection for nuget.org.
+
+1. Run the tests. They need no setup:
+
+   ```bash
+   dotnet test RepoScanner.sln
+   ```
+
+2. Save the database's connection string as a user environment variable. `.\SQLEXPRESS` is SQL Server Express on this machine; change it if yours has another name:
+
+   ```bash
+   setx Scanner__Database__ConnectionString "Server=.\SQLEXPRESS;Database=RepoScanner;Trusted_Connection=True;TrustServerCertificate=True"
+   ```
+
+3. Open a new terminal, so it sees the variable, and create the database and its tables by applying the migrations, which hold the table schema in `src/RepoScanner.Data/Migrations`. Run the second command again whenever you pull a change that adds a migration:
+
+   ```bash
+   dotnet tool restore
+   ```
+
+   ```bash
+   dotnet ef database update --project src/RepoScanner.Data --startup-project src/RepoScanner.Data
+   ```
+
+4. Scan the fake secrets, then the insecure code. Each scan ends with a summary line, such as `Scan run 1 Completed (OnDemand) for Local/secrets-repo ... 9 found, 9 new ...`:
+
+   ```bash
+   dotnet run --project src/RepoScanner.Scanner -- --path tests/fixtures/secrets-repo
+   ```
+
+   ```bash
+   dotnet run --project src/RepoScanner.Scanner -- --path tests/fixtures/patterns-repo
+   ```
+
+5. See what it found. In SSMS, in the `RepoScanner` database, this lists each finding with its rule, severity, file, line and status:
+
+   ```sql
+   SELECT r.Name AS Repository, f.RuleId, f.Severity, f.FilePath, f.LineNumber, f.Status, f.Message
+   FROM Findings AS f
+   JOIN Repositories AS r ON r.Id = f.RepositoryId
+   ORDER BY r.Name, f.FilePath, f.LineNumber;
+   ```
+
+The rest of this README covers each part in full: [Scan a local folder](#scan-a-local-folder) explains the scanners and the rules, and [Database and migrations](#database-and-migrations) the database.
+
+Beyond this, two things need more than your own machine:
+
+- **Scanning from the queue**, as in Azure, also needs Azurite and an Azure DevOps organisation with a PAT that can read its code: see [Scan from the queue locally](#scan-from-the-queue-locally). The settings name `BlacklightInternalsMo`, the organisation the scanner was built for. To use your own, set the `Scanner__AzureDevOps__OrganizationUrl` user environment variable, which wins over `appsettings.Development.json`, and give `enqueue-local.ps1` your own project and repository names.
+- **Deploying** needs an Azure subscription with the resources in [Deployment](#deployment).
+
+## Project structure
+
+```text
+RepoScanner/
+|-- RepoScanner.sln
+|-- global.json                pins the .NET SDK version
+|-- Directory.Build.props      build settings shared by every project
+|-- Directory.Packages.props   every NuGet package version, set once (Central Package Management)
+|-- .editorconfig              code style rules, enforced during build
+|-- .config/                   dotnet-tools.json, which pins the dotnet ef tool version
+|-- Dockerfile                 the scanner image: built with the .NET SDK, shipped on the .NET runtime with git
+|-- .dockerignore              what the image build may read: only the build files and src/
+|-- .env.example               the container's settings, copied to the git-ignored .env and filled in
+|-- azure-pipelines.yml        builds and tests both apps, pushes the image, migrates, deploys both
+|-- deploy/                    Deploy-ScannerJob.ps1 and Deploy-Dashboard.ps1, run by the pipeline
+|-- scripts/
+|   |-- enqueue-local.ps1      puts a scan request on a queue in local Azurite
+|   `-- test-container.ps1     checks the scanner image, its connections and a real scan end to end
+|-- docs/
+|   |-- adr/                   decision records (index in docs/adr/README.md)
+|   |-- design/                one design per Issue
+|   |-- contracts/             the scan request example the enqueuer and the scanner both test against
+|   `-- images/                diagrams used in the documentation
+|-- src/
+|   |-- RepoScanner.Core/      domain types and contracts shared by every project (no dependencies)
+|   |-- RepoScanner.Data/      EF Core database access and migrations, shared with the dashboard
+|   `-- RepoScanner.Scanner/   the console app
+|       |-- Queue/             reads scan requests from the queue, and moves bad ones to the poison queue
+|       |-- Sources/           clones each repository into its own folder, and deletes it after
+|       |-- Git/               runs git
+|       |-- Files/             walks a folder's files, with the skip rules
+|       |-- Secrets/           the secret scanner and its rules
+|       |-- Packages/          the package scanner and its nuget.org client
+|       |-- CodePatterns/      the code-pattern scanner and its rules
+|       |-- Reconciliation/    matches findings to the ones already stored, by fingerprint
+|       |-- Local/             the --path mode
+|       |-- Configuration/     settings, checked when the app starts
+|       |-- Logging/           text or JSON log lines, and each scan's log scope
+|       |-- ScanOrchestrator.cs      one execution, message by message
+|       |-- RepositoryScanRunner.cs  one repository: every scanner, then the findings saved
+|       `-- Program.cs         host, start-up checks and exit codes
+`-- tests/
+    |-- RepoScanner.Core.Tests/     NUnit tests for Core
+    |-- RepoScanner.Data.Tests/     NUnit tests for Data
+    |-- RepoScanner.Scanner.Tests/  NUnit tests for Scanner
+    `-- fixtures/              pretend repositories for the scanners' tests: every secret in them is fake, every package old and every insecure pattern there on purpose
+```
 
 ## Project dependencies
 
@@ -39,18 +178,16 @@ dotnet build RepoScanner.sln
 ```
 
 ```bash
-dotnet run --project src/RepoScanner.Scanner
-```
-
-```bash
 dotnet test RepoScanner.sln
 ```
 
-Without `--path`, `dotnet run` reads its queue: see [Scan from the queue locally](#scan-from-the-queue-locally).
+To run the scanner, start with `--path`, as in [Quick start](#quick-start). On its own, `dotnet run` reads its queue, as the scanner does in Azure, so it first needs Azurite, the queues and a PAT: see [Scan from the queue locally](#scan-from-the-queue-locally). Without a PAT it stops at once with exit code 2, naming the missing setting; with one but no Azurite, it cannot reach the queue and exits 1.
 
 `dotnet test` also measures line coverage (coverlet) and fails if Core or Scanner drop below 80%. Data's coverage is reported but not enforced, and leaves out the generated `Migrations/` code. Reports are written to `tests/<project>/TestResults/coverage/coverage.cobertura.xml` (git-ignored).
 
 The tests need no database server: the Data tests use a new in-memory SQLite database for each test.
+
+A few tests are skipped on Windows unless Developer Mode is on, because they create shortcut-like links to other files and folders, which Windows only allows then. The pipeline runs the same tests on Linux after every merge into `develop`, and stops before building the image if they fail (see [Deployment](#deployment)). Nothing runs them on a pull request, so run them before completing one.
 
 The coverage table per project is hidden by the .NET terminal logger in an interactive terminal. To see it, and each test by name:
 
@@ -259,6 +396,8 @@ dotnet run --project src/RepoScanner.Scanner -- --path tests/fixtures/packages-r
 dotnet run --project src/RepoScanner.Scanner -- --path tests/fixtures/patterns-repo
 ```
 
+To see the findings, use the query in step 5 of [Quick start](#quick-start).
+
 - The folder is saved in `Repositories` with the project name `Local`, and each scan as a row in `ScanRuns`, with one `ScannerResults` row per scanner.
 - Each secret finding has a masked preview and a SHA-256 hash of the secret. The secret itself is never saved or logged ([ADR-023](docs/adr/ADR-023-secret-hash-is-an-unsalted-sha-256.md)).
 - The package scanner reads the `.csproj` and `Directory.Packages.props` files, and reports each package version with a known vulnerability as a `PKG001` finding, with the advisory's severity and link. A floating version such as `12.0.*` is checked at the version a build would get. A version set centrally is reported once, on its `Directory.Packages.props` line ([Issue 5 design](docs/design/2026-09-27-nuget-vulnerability-scanner.md)).
@@ -278,7 +417,7 @@ dotnet run --project src/RepoScanner.Scanner -- --path tests/fixtures/patterns-r
 
 - A code-pattern finding keeps its identity when code above it moves or the file is reformatted: its fingerprint comes from its class, method and code, not its line ([ADR-024](docs/adr/ADR-024-fingerprint-per-scanner-without-line-numbers.md)). The two empty catches in two methods of one file are two findings.
 - If one scanner fails, for example the package scanner because nuget.org cannot be reached, the other scanners carry on and their findings are saved. The run is then `PartiallyCompleted`: `ScanRuns.ErrorMessage` names the scanner that failed and why, and its `ScannerResults` row is `Failed`. A scanner that failed never resolves its own findings, so they keep their last status until it runs again ([ADR-025](docs/adr/ADR-025-auto-resolve-only-for-scanners-that-completed.md)). If every scanner fails, the run is `Failed`.
-- Folders named `.git`, `bin`, `obj`, `node_modules`, `packages`, `.vs` and `TestResults`, files over 1 MB, binary files, symbolic links and files that cannot be opened are skipped.
+- Folders named `.git`, `bin`, `obj`, `node_modules`, `packages`, `.vs` and `TestResults`, files over 1 MB, binary files, shortcut-like links to other files or folders, and files that cannot be opened are skipped.
 - So is any folder below the scanned one that contains a `.reposcanner-exclude` file. RepoScanner's own test data has one, so its fake secrets and old packages are not reported when this repository is scanned.
 - `tests/fixtures/secrets-repo`, `tests/fixtures/packages-repo` and `tests/fixtures/patterns-repo` are pretend repositories, for trying the scanners out: every secret in them is fake, the packages are old versions on purpose, and the insecure code is on purpose too.
 
@@ -314,8 +453,7 @@ Without `--path`, the scanner does what it does in Azure: it takes scan requests
 
 The organisation, `https://dev.azure.com/BlacklightInternalsMo`, is in `appsettings.Development.json`, since it is not a secret.
 
-The scanner never creates queues: in Azure it may only use them. The script below creates the four it needs, `scan-nightly`, `scan-ondemand`, `scan-nightly-poison` and `scan-ondemand-poison`, the first time; or create them in Storage Explorer.
-
+The scanner never creates queues: in Azure it may only use them (see [The storage queues](#the-storage-queues)). The script below creates the four it needs, `scan-nightly`, `scan-ondemand`, `scan-nightly-poison` and `scan-ondemand-poison`, the first time; or create them in Storage Explorer.
 ### Add a scan request
 
 With the script, which needs the Azure CLI:
@@ -446,9 +584,9 @@ The project files are copied and restored before the code, so the restore step s
 
 ## Deployment
 
-The scanner and the dashboard are deployed to the dev environment, the resource group `RepoAnalysis-dev` in UK West, by this repository's pipeline, [azure-pipelines.yml](azure-pipelines.yml) ([ADR-030](docs/adr/ADR-030-deploy-to-a-dev-environment-through-azure-pipelines.md)). The enqueuer has its own pipeline in its own repository. Every setting, and the reason for it, is in the [pipelines design](docs/design/2026-10-19-build-and-deployment-pipelines.md).
+The scanner and the dashboard are deployed to the dev environment, the resource group `RepoAnalysis-dev` in UK West, by this repository's pipeline, [azure-pipelines.yml](azure-pipelines.yml) ([ADR-030](docs/adr/ADR-030-deploy-to-a-dev-environment-through-azure-pipelines.md)). They were first deployed on 2026-10-19 (Issue 12). The enqueuer has its own pipeline in [its own repository](https://github.com/messat/Enqueuer). Every setting, and the reason for it, is in the [pipelines design](docs/design/2026-10-19-build-and-deployment-pipelines.md).
 
-What a merge into `develop`, here or in the Dashboard repository, does:
+What a merge into `develop`, here or in the [Dashboard repository](https://github.com/messat/Dashboard), does:
 
 1. The pipeline checks out this repository and the Dashboard repository's `develop`.
 2. **Build:** both apps are restored, built and tested on a Microsoft-hosted Linux agent, each with its 80% line coverage gate. The scanner's job also writes the migration script; the dashboard's zips the app.
@@ -457,7 +595,41 @@ What a merge into `develop`, here or in the Dashboard repository, does:
 5. **Deploy the scanner:** `deploy/Deploy-ScannerJob.ps1` creates `job-scanner-nightly-dev` and `job-scanner-ondemand-dev` if they are missing, or updates them to the new image and puts every setting back.
 6. **Deploy the dashboard:** `deploy/Deploy-Dashboard.ps1` checks Easy Auth is on, puts the web app's settings back, starts it if it is stopped and deploys the zip.
 
-A change only to `docs` or to Markdown files runs nothing. A pull request into `develop` or `main` runs the Build stage only. The pipeline signs in through the service connection `sc-reposcanner-dev` as `id-pipeline`, so Azure DevOps holds no secret ([ADR-007](docs/adr/ADR-007-managed-identity-throughout.md)).
+A change only to `docs` or to Markdown files runs nothing. The pipeline's comments describe build validation policies that would run its Build stage on a pull request into `develop` or `main`, but they were never added in Azure DevOps, so a pull request runs nothing. The pipeline signs in through the service connection `sc-reposcanner-dev` as `id-pipeline`, so Azure DevOps holds no secret ([ADR-007](docs/adr/ADR-007-managed-identity-throughout.md)).
+
+### The storage queues
+
+The four queues are in the storage account `strreposcannerdev`, which, like the rest of the dev environment, was created by hand with the Azure CLI before the first deployment (the [pipelines design](docs/design/2026-10-19-build-and-deployment-pipelines.md), The dev environment). Neither the pipeline nor the scanner creates queues: the scanner may only use them, and stops with exit code 2 if one is missing. Locally, Azurite stands in for the storage account, and `enqueue-local.ps1` creates the same four queues there (see [Scan from the queue locally](#scan-from-the-queue-locally)).
+
+| Queue | Filled by | Read by |
+|---|---|---|
+| `scan-nightly` | The enqueuer, at 02:00 UTC | `job-scanner-nightly-dev` |
+| `scan-ondemand` | The dashboard's "Scan now" | `job-scanner-ondemand-dev` |
+| `scan-nightly-poison` | The nightly job, with the messages it cannot process | A person, in Storage Explorer, who fixes the cause and moves them back |
+| `scan-ondemand-poison` | The on-demand job, the same | The same |
+
+To create them in a new storage account, signed in with a role that may create queues, such as Storage Queue Data Contributor:
+
+```powershell
+foreach ($q in 'scan-nightly', 'scan-ondemand', 'scan-nightly-poison', 'scan-ondemand-poison') { az storage queue create --account-name strreposcannerdev --name $q --auth-mode login }
+```
+
+The apps sign in to the queues with their managed identities, never with an account key ([ADR-007](docs/adr/ADR-007-managed-identity-throughout.md)). Each role is given on one queue, not on the whole storage account, so each identity can do only what it needs ([ADR-014](docs/adr/ADR-014-two-runtime-identities.md)). On 2026-12-10 Azure listed these:
+
+| Queue | `id-scanner` (the enqueuer and both scanner jobs) | `id-dashboard` |
+|---|---|---|
+| `scan-nightly` | Message Sender, Message Processor, Reader | None |
+| `scan-ondemand` | Message Processor, Reader | Message Sender |
+| `scan-nightly-poison` | Message Sender | None |
+| `scan-ondemand-poison` | Message Sender | None |
+
+Each role's full name starts `Storage Queue Data`. Message Sender adds messages; Message Processor takes and deletes them; Reader lets a job's scale rule see how many are waiting, which Message Processor does not allow. To give one, for example:
+
+```bash
+az role assignment create --assignee-object-id <identity's object ID> --assignee-principal-type ServicePrincipal --role "Storage Queue Data Message Processor" --scope "<storage account ID>/queueServices/default/queues/scan-nightly"
+```
+
+The storage account ID comes from `az storage account show --name strreposcannerdev --resource-group RepoAnalysis-dev --query id --output tsv`, and an identity's object ID from `az identity show --name id-scanner --resource-group RepoAnalysis-dev --query principalId --output tsv`.
 
 ### The scanner's jobs
 
@@ -473,6 +645,8 @@ Both run in the Container Apps environment `code-reposcanner-dev` as `id-scanner
 | `Scanner__Queue__Name` | `scan-nightly` | `scan-ondemand` |
 
 Both also have `AZURE_CLIENT_ID` (`id-scanner`'s client ID), `Scanner__Queue__ServiceUri` (`https://strreposcannerdev.queue.core.windows.net`), `Scanner__AzureDevOps__OrganizationUrl`, `Scanner__AzureDevOps__Pat` as a Key Vault reference that names no version, so a renewed PAT is picked up without a deployment, and `Scanner__Database__ConnectionString` signing in as `id-scanner`. Every other setting keeps its Production default.
+
+On 2026-12-10 Azure listed `job-scanner-nightly-dev`'s last 20 executions, one a night from 2026-11-21, and `job-scanner-ondemand-dev`'s two, on 2026-12-09, all `Succeeded`, on image `reposcanner:9`.
 
 The jobs are changed only by the pipeline. To roll back, run the deploy stages of an earlier run again: each deploys its own image. The schema is not rolled back, which expand/contract allows for ([ADR-006](docs/adr/ADR-006-migrations-applied-by-the-pipeline.md)).
 
@@ -531,9 +705,9 @@ There is no Log Analytics on this machine. Run the container with a name, as in 
 
 ### Searching in Log Analytics
 
-Each line is in the `Log` column of `ContainerAppConsoleLogs` as text, so a search first unpacks it with `parse_json`.
+Each line is in the `Log` column of `ContainerAppConsoleLogs` as text, so a search first unpacks it with `parse_json`. Each search here was run against the dev workspace, `log-reposcanner-dev`, on 2026-12-10, when it held the 30 days from 2026-11-11.
 
-One scan, every line:
+One scan, every line. The ID is from a local run; in Azure, use one from the enqueuer's `Queued` line or a scan's summary line. For the last nightly scan's ID it found the enqueuer's `Queued` line and 17 of the scanner's lines:
 
 ```kusto
 ContainerAppConsoleLogs
@@ -553,13 +727,15 @@ ContainerAppConsoleLogs
 | project TimeGenerated, Repository = tostring(e.RepositoryName), Status = tostring(e.ScanRunStatus), Error = tostring(e.ErrorMessage), CorrelationId = tostring(e.CorrelationId)
 ```
 
+On 2026-12-10, run over all 30 days, it found nothing. From 2026-11-15 to 2026-12-10 the nightly job completed 130 scans, the 5 repositories of the `Kudos Wall` project every night, and the on-demand job 2, every one `Completed`. From 2026-11-11 to 2026-11-15 nothing was queued, as Azure DevOps refused the enqueuer's PAT (see [Alerts](#alerts)).
+
 Changing the last lines gives other searches. One repository's lines in the last day: `where TimeGenerated > ago(1d) and tostring(e.RepositoryName) == "Kudos-Wall"`. Slow scans: `where toint(e.DurationMs) > 600000`. Each scanner's average time: `summarize avg(toint(e.ScannerDurationMs)) by tostring(e.ScannerType)`.
 
 ### Alerts
 
-The alert rules are not in this release ([ADR-029](docs/adr/ADR-029-this-release-runs-locally-without-pipelines.md)); when a pipeline exists, it creates them, how often they run and who they tell (Issue 12). They use these two searches, and tests fail if either line they rely on changes.
+There are no alert rules. Issue 12 planned two, made from the searches below, checked every 15 minutes and sending an email through one action group, for the pipeline to create once `id-pipeline` had Monitoring Contributor (decision 22 of the [pipelines design](docs/design/2026-10-19-build-and-deployment-pipelines.md)). That step was never done: on 2026-12-10 `RepoAnalysis-dev` had no alert rule and no action group. The two searches still work when run by hand, and tests fail if either line they rely on changes.
 
-A message moved to a poison queue. Only the two poison lines have `PoisonQueueName`, so the search does not depend on their wording:
+A message moved to a poison queue. Only the two poison lines have `PoisonQueueName`, so the search does not depend on their wording. On 2026-12-10 it found nothing in the 30 days kept:
 
 ```kusto
 ContainerAppConsoleLogs
@@ -576,6 +752,8 @@ ContainerAppConsoleLogs
 | where tostring(e["@l"]) == "Fatal" and tostring(e["@m"]) startswith "Azure DevOps refused the token"
 | project TimeGenerated, ContainerGroupName, Message = tostring(e["@m"])
 ```
+
+On 2026-12-10 it found only the enqueuer's lines, from 2026-11-11 to 2026-11-15, when Azure DevOps refused the PAT the two apps share. The scanner logged none: with nothing on its queue, it never started.
 
 ## Known limitations
 
@@ -639,8 +817,16 @@ Logs:
 - Text lines, in `Development` or with `Scanner__Logging__Format=Text`, can only be searched by their words.
 - The start-up logger reads `Scanner:Logging:Format` from environment variables and the command line only, not from appsettings files.
 - In JSON, Information lines have no `@l`, and `@m` puts string values in quotes.
-- The searches are checked against Log Analytics only once the job runs in Azure, which is not in this release (ADR-029); until then, tests check the JSON lines they rely on.
-- Field names are part of the searches and alerts: renaming one breaks any search that uses it.
+- Tests check the JSON lines the searches rely on, but only running a search in Log Analytics checks the search itself, as on 2026-12-10 (see [Searching in Log Analytics](#searching-in-log-analytics)).
+- Field names are part of the searches: renaming one breaks any search that uses it.
+
+Deployment:
+
+- There are no alert rules, so a poisoned message or a rejected PAT is noticed only by running the searches in [Alerts](#alerts).
+- Nothing runs the tests on a pull request: the pipeline runs only after a merge into `develop`, as the build validation policies its comments describe were never added in Azure DevOps.
+- There is one environment, dev, and no production jobs or dashboard.
+- The storage account still allows its access keys, though no app uses them: every app signs in with its identity. Turning them off was left for later.
+- The PAT in Key Vault is shared with the enqueuer and has an expiry date. Once Azure DevOps refuses it, the enqueuer queues nothing, so the nightly scan stops too, as from 2026-11-11 to 2026-11-15. A new PAT goes into Key Vault as a new version of `azure-devops-pat`, which the jobs pick up without a deployment.
 
 ## Exit codes
 
@@ -658,37 +844,6 @@ To see exit code 2 locally, run without the Development settings:
 
 ```bash
 dotnet run --project src/RepoScanner.Scanner --no-launch-profile
-```
-
-## Repository layout
-
-```
-global.json               pins the .NET SDK version
-Directory.Build.props     build settings shared by every project
-Directory.Packages.props  every NuGet package version, set once (Central Package Management)
-.editorconfig             code style rules, enforced during build
-Dockerfile                the scanner image: built with the .NET SDK, shipped on the .NET runtime with git
-.dockerignore             what the image build may read: only the build files and src/
-.env.example              the container's settings, copied to the git-ignored .env and filled in
-.config/
-  dotnet-tools.json       pins the dotnet ef tool version
-RepoScanner.sln           solution file
-scripts/
-  enqueue-local.ps1       puts a scan request on a queue in local Azurite, creating the queues first if needed
-  test-container.ps1      builds the scanner image and checks it, its connections and a real scan end to end
-docs/
-  adr/                    architecture decision records (index in docs/adr/README.md)
-  design/                 design documents, one per issue
-  images/                 diagrams used in the documentation
-src/
-  RepoScanner.Core/       domain types and contracts shared by every project (no dependencies)
-  RepoScanner.Data/       EF Core database access (DbContext, Fluent API configurations, migrations), shared with the dashboard
-  RepoScanner.Scanner/    the console app
-tests/
-  RepoScanner.Core.Tests/     NUnit tests for Core
-  RepoScanner.Data.Tests/     NUnit tests for Data
-  RepoScanner.Scanner.Tests/  NUnit tests for Scanner
-  fixtures/                   pretend repositories for the scanners' tests (every secret in them is fake, every package old and every insecure pattern there on purpose)
 ```
 
 ## Conventions
